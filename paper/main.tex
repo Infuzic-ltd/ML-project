@@ -1,0 +1,557 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage[table]{xcolor}
+\usepackage{cite}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+% Table style: light grey header row, white body rows
+\newcommand{\hdr}{\rowcolor{gray!15}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\renewcommand{\arraystretch}{1.12}
+
+\begin{document}
+
+\title{Can We Still Trust Machine Learning Models When Input Features Change? An Empirical Study of Feature Drift on Tabular Data}
+
+\author{
+\IEEEauthorblockN{Muhammad Bilal Shaikh}
+\IEEEauthorblockA{MS Data Science\\
+FAST-NUCES Karachi\\
+muhammadbilalarifshaikh@gmail.com}
+\and
+\IEEEauthorblockN{Sheheryar Izhar}
+\IEEEauthorblockA{MS Computer Science\\
+FAST-NUCES Karachi\\
+sheheryarizhar@gmail.com}
+\and
+\IEEEauthorblockN{Sohail Ahmed Malik}
+\IEEEauthorblockA{Visiting Faculty\\
+FAST-NUCES Karachi\\
+sohailahmedm04@gmail.com}
+}
+
+\maketitle
+
+\begin{abstract}
+Tabular models are usually evaluated on test data drawn from the training distribution, yet deployed features drift. Building on the TabFSBench feature-shift benchmark, we study four drift types (shift, noise, scale, missingness) at five strengths on four datasets: UCI Adult, UCI Heart Disease, UCI Credit Card Default and the multiclass Crop Recommendation data. We test Logistic Regression, Random Forest, XGBoost and a multi-layer perceptron over five seeds, and measure accuracy, F1, AUC, calibration (ECE) and SHAP ranking stability. At one standard deviation of drift, accuracy fell by up to 0.90 (Crop) and 0.61 (Adult) while ECE rose by a similar amount, so models stayed confident while wrong. Drift in the single most important feature caused most of the loss, no model family was robust on every dataset, and SHAP rankings degraded with drift strength. We propose the Importance-Weighted Drift Score (IWDS), the sum of per-feature PSI weighted by the model's SHAP importance. Without labels, IWDS predicted the accuracy drop better than mean PSI in 74 of 80 runs and mean KS in 54 of 80 (Wilcoxon $p<0.001$); an importance-weighted KS variant performed best overall. A real site-shift check on four hospitals shows that label shift, invisible to feature-drift scores, must be monitored separately.
+\end{abstract}
+
+\begin{IEEEkeywords}
+feature drift, dataset shift, tabular data, calibration, SHAP, drift detection
+\end{IEEEkeywords}
+
+\section{Introduction}
+Models trained on tabular data are deployed in settings where input features rarely stay fixed. Sensors are recalibrated, units change, data-entry practices drift and fields go missing. Most models are still evaluated under the closed-environment assumption that training and test data share one distribution \cite{quinonero2009,moreno2012}. TabFSBench \cite{cheng2025tabfsbench} showed that even the removal of a few features, filled by mean imputation, causes clear degradation. It also showed that the summed importance of the shifted features is roughly linear in the performance drop.
+
+This study extends that line of work from feature removal to distributional feature drift. We perturb test features by shift, noise, rescaling and missingness, at five controlled strengths. We also ask whether a practitioner can trust the model's confidence and explanations after drift, beyond its accuracy. We address three research questions:
+\begin{enumerate}
+\item \textbf{RQ1:} How do accuracy, F1 and calibration (ECE) of common tabular models degrade as feature drift grows, and which drift types and models are most fragile?
+\item \textbf{RQ2:} How stable are SHAP feature-importance rankings under drift?
+\item \textbf{RQ3:} Does an Importance-Weighted Drift Score (IWDS), the sum of per-feature PSI weighted by model importance, predict the performance drop better than unweighted drift statistics (mean PSI, mean KS)?
+\end{enumerate}
+
+Our contributions are fourfold:
+\begin{itemize}
+\item A controlled drift benchmark on four tabular datasets (Adult, Heart Disease, Credit Card Default, Crop Recommendation; binary and multiclass) with four model families, five seeds and four drift operators.
+\item Joint measurement of accuracy, F1, AUC, calibration and SHAP rank stability, showing that calibration and explanations fail along with accuracy.
+\item IWDS, a label-free monitoring score that turns TabFSBench's importance--degradation observation into a deployable signal, with a statistical test against unweighted baselines.
+\item A real-world check: models trained on the Cleveland clinic are tested on three other hospitals, a natural feature-shift setting also used in \cite{cheng2025tabfsbench}.
+\end{itemize}
+
+\section{Literature Review}
+The closest prior work is TabFSBench \cite{cheng2025tabfsbench}, the base paper for this study; we extend its feature-shift protocol to distributional drift, calibration and explanations.
+
+\textit{Feature shift benchmark (base paper).} TabFSBench \cite{cheng2025tabfsbench} is the first benchmark for feature shift in open environments. It covers 12 datasets, four shift scenarios (single, most/least relevant, random) and tree models, deep models and LLMs. Shifted features are removed and filled by mean imputation, which its Appendix~F finds is the best simple fill. It reports three observations. Most models have limited robustness to feature shift. The summed Pearson-correlation importance of the shifted features is linearly related to degradation ($\rho=0.74$). Closed-environment accuracy predicts accuracy under shift. Its Appendix~C uses a real Heart dataset collected at different sites.
+
+\textit{Dataset shift.} Covariate, prior and concept shift are formalised in \cite{quinonero2009} and \cite{moreno2012}. Gama et al.\ \cite{gama2014} survey concept drift adaptation. TableShift \cite{gardner2023tableshift} and WhyShift \cite{liu2023whyshift} benchmark natural shifts in tabular data and find that covariate shift alone often explains less of the drop than expected. Grinsztajn et al.\ \cite{grinsztajn2022} show tree ensembles remain strong on tabular data, which motivates our model set.
+
+\textit{Detecting shift.} Rabanser et al.\ \cite{rabanser2019} compare two-sample tests for detecting shift and find univariate KS tests on representations competitive. In industry, the Population Stability Index (PSI) \cite{siddiqi2006} is the standard univariate monitor. Neither weights features by how much the model uses them.
+
+\textit{Calibration under shift.} Guo et al.\ \cite{guo2017} show modern networks are often overconfident; ECE \cite{naeini2015} is the standard summary. Ovadia et al.\ \cite{ovadia2019} find that calibration degrades under shift for all methods they test, but study images and text rather than tabular data.
+
+\textit{Explanation stability.} SHAP \cite{lundberg2017,lundberg2020} is the most used attribution method for tabular models. Alvarez-Melis and Jaakkola \cite{alvarez2018} show that explanations can change sharply under small input changes. We measure this at the level of global importance rankings under drift.
+
+\section{Research Gap}
+No prior tabular study measures accuracy, calibration and explanation stability together under controlled feature drift, or tests an importance-weighted drift score against standard monitors. Table~\ref{tab:gap} lists the four gaps that follow from the review.
+
+\begin{table*}[t]
+\centering
+\caption{Research gaps addressed by this study}
+\label{tab:gap}
+\footnotesize
+\begin{tabular}{L{3.2cm}L{6.4cm}L{6.4cm}}
+\toprule
+\hdr Gap & Prior work & This study \\
+\midrule
+Type of shift & TabFSBench removes features (missing values) & Shift, noise, scale and missingness at five strengths \\
+Trust beyond accuracy & Calibration under shift studied on images and text \cite{ovadia2019} & ECE and overconfidence on tabular models \\
+Explanations & SHAP robustness tested on single inputs \cite{alvarez2018} & Global SHAP ranking stability across drift levels \\
+Monitoring & Importance--degradation link shown with labels \cite{cheng2025tabfsbench}; PSI and KS unweighted \cite{rabanser2019,siddiqi2006} & IWDS: label-free, importance-weighted, tested against mean PSI and KS \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Methodology}
+We train four model families on clean data, perturb only the test set with controlled drift, and compare performance, calibration, SHAP rankings and drift scores before and after.
+
+\subsection{Datasets}
+Table~\ref{tab:data} summarises the four datasets. They cover small and large samples, binary and multiclass targets, and domains from census and medicine to credit and agriculture. For the multiclass Crop data we report macro-F1 and one-vs-rest AUC, ECE on top-label confidence, and SHAP importance as mean $|\text{SHAP}|$ over classes.
+
+Each seed uses a stratified 70/30 train/test split. Numeric features are mean-imputed and standardised; categorical features are mode-imputed and one-hot encoded. The preprocessor is fitted on training data only. For the real-shift check (Section~\ref{sec:site}) we also use the Hungary (294), Switzerland (123) and Long Beach VA (200) files of the Heart Disease archive.
+
+\begin{table*}[t]
+\centering
+\caption{Datasets}
+\label{tab:data}
+\footnotesize
+\begin{tabular}{L{3.0cm}L{1.6cm}L{4.4cm}L{4.0cm}L{2.6cm}}
+\toprule
+\hdr Dataset & Rows & Numeric features & Categorical features & Target \\
+\midrule
+UCI Adult \cite{adult} & 48,842 (train + test pooled) & 6: age, fnlwgt, education\_num, capital\_gain, capital\_loss, hours\_per\_week & 7: workclass, marital\_status, occupation, relationship, race, sex, native\_country & Income $>$ 50K (24\% positive) \\
+UCI Heart Disease, Cleveland \cite{heart,detrano1989} & 303 & 6: age, trestbps, chol, thalach, oldpeak, ca & 7: sex, cp, fbs, restecg, exang, slope, thal & Disease present, num $>0$ (46\% positive) \\
+UCI Default of Credit Card Clients \cite{yeh2009} & 30,000 & 20: credit limit, age, 6 monthly repayment-status codes, 6 bill amounts, 6 payment amounts & 3: sex, education, marriage & Default next month (22\% positive) \\
+Crop Recommendation \cite{ingle2020} & 2,200 & 7: N, P, K, temperature, humidity, pH, rainfall & None & 22 crop classes, 100 rows each \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Models}
+Logistic Regression (LR), Random Forest (RF, 200 trees), XGBoost \cite{chen2016} (300 trees, learning rate 0.05) and a multi-layer perceptron (MLP). Capacity is reduced on the 303-row Heart data: tree depth 3 for XGBoost, and one 32-unit hidden layer with strong L2 penalty ($\alpha=1.0$) for the MLP. Adult, Credit and Crop use depth 6 and a (64, 32) MLP with early stopping.
+
+\subsection{Drift Operators}
+Drift is applied to test features at strength $s\in\{0.25, 0.5, 1, 1.5, 2\}$, measured in training standard deviations $\sigma$ (Table~\ref{tab:ops}). Missing values are filled with the training mean or mode, the fill TabFSBench found best \cite{cheng2025tabfsbench}, so missingness at $p=1$ reproduces its feature removal.
+
+\begin{table}[t]
+\centering
+\caption{Drift operators}
+\label{tab:ops}
+\footnotesize
+\begin{tabular}{L{0.95cm}L{2.5cm}L{1.6cm}L{2.0cm}}
+\toprule
+\hdr Drift & Operation & Range over $s$ & Real-world analogue \\
+\midrule
+Shift & $x + s\sigma$ & $+0.25\sigma$ to $+2\sigma$ & Sensor offset, inflation \\
+Noise & $x + \mathcal{N}\!\left(0,(s\sigma)^2\right)$ & $\sigma$ 0.25 to 2 & Measurement error \\
+Scale & $x(1+s)$ & $\times1.25$ to $\times3$ & Unit or currency change \\
+Missing & Fraction $p=\min(0.4s, 0.8)$ set to training mean/mode & 10\% to 80\% & Field dropped, sensor failure \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Drift Scores}
+All scores compare the drifted test column with the training column and need no labels. PSI uses 10 training-quantile bins (categories for categorical features); KS is the two-sample Kolmogorov--Smirnov statistic (total-variation distance for categorical features). For feature $j$ with training bin shares $p_{jb}$ and drifted shares $q_{jb}$,
+\begin{equation}
+\mathrm{PSI}_j = \sum_{b} \left(q_{jb} - p_{jb}\right) \ln \frac{q_{jb}}{p_{jb}}.
+\end{equation}
+The two baselines are mean PSI and mean KS over all features. The proposed IWDS weights each feature's PSI by the model's normalised mean $|\text{SHAP}|$ importance $w_j$, computed on clean unlabeled data:
+\begin{equation}
+\mathrm{IWDS} = \sum_{j} w_j\,\mathrm{PSI}_j, \qquad w_j = \frac{\overline{|\phi_j|}}{\sum_k \overline{|\phi_k|}}.
+\end{equation}
+IW-KS (the same weights on KS) is an ablation that separates the effect of weighting from the choice of PSI. Unlike TabFSBench's Pearson-correlation importance, $w_j$ is model-specific and label-free at monitoring time.
+
+\subsection{Metrics}
+\begin{itemize}
+\item \textit{Performance:} accuracy, F1 (positive class), ROC-AUC.
+\item \textit{Calibration:} ECE \cite{naeini2015} with 15 bins on top-label confidence, and overconfidence $=$ mean confidence $-$ accuracy.
+\item \textit{Explanation stability:} Spearman $\rho$ between the clean and drifted mean $|\text{SHAP}|$ vectors over 200 test rows. Explainers: Linear (LR), Tree \cite{lundberg2020} (RF, XGBoost), Permutation (MLP, 50 background rows). One-hot SHAP values are summed per original feature.
+\end{itemize}
+
+\subsection{Experiments}
+Every experiment is repeated with 5 seeds (0--4); we report mean $\pm$ standard deviation. Table~\ref{tab:exp} lists the four experiments.
+
+\begin{table*}[t]
+\centering
+\caption{Experimental design}
+\label{tab:exp}
+\footnotesize
+\begin{tabular}{L{3.2cm}L{2.0cm}L{7.0cm}L{3.6cm}}
+\toprule
+\hdr Experiment & Question & Design & Analogue in TabFSBench \cite{cheng2025tabfsbench} \\
+\midrule
+E1 Global drift & RQ1, RQ2 & 4 drift types $\times$ 5 strengths on all numeric features & None \\
+E2 Important vs unimportant & RQ1 & Drift only the most or least SHAP-important numeric feature & Most/least relevant shift \\
+E3 Random scenarios & RQ3 & 80 scenarios per dataset $\times$ seed: random type, $s\sim U(0.1, 2)$, 1--3 random features & Random shift \\
+E4 Real site shift & External check & Train on Cleveland, test on Hungary, Switzerland, Long Beach VA & Appendix C Heart dataset \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+For RQ3, each score is correlated with the observed accuracy drop across the 80 scenarios (Spearman $\rho$, per dataset $\times$ model $\times$ seed). We also measure how well each score flags harmful drift (accuracy drop $>0.02$) by ROC-AUC. IWDS and the baselines are compared on the 80 paired $\rho$ values (4 datasets $\times$ 4 models $\times$ 5 seeds) with a two-sided Wilcoxon signed-rank test.
+
+\section{Results}
+Feature drift hurts accuracy and calibration together on all four datasets. How much depends mostly on the dataset and the drift type, less on the model. Weighting drift by model importance predicts the drop better than unweighted statistics. All values are means over 5 seeds.
+
+\subsection{Clean Performance}
+XGBoost is the strongest model on Adult, and RF and XGBoost on Crop ($\geq 0.993$) (Table~\ref{tab:clean}). On Heart and Credit the models lie within one standard deviation of each other, except LR on Credit. Credit F1 is low (0.36--0.47) because only 22\% of clients default. Crop F1 is macro-averaged over 22 classes.
+
+\begin{table}[t]
+\centering
+\caption{Clean test performance (mean over 5 seeds)}
+\label{tab:clean}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llcccc}
+\toprule
+\hdr Dataset & Model & Accuracy & F1 & AUC & ECE \\
+\midrule
+Adult & LR & 0.854 $\pm$ 0.002 & 0.666 & 0.907 & 0.008 \\
+Adult & RF & 0.863 $\pm$ 0.002 & 0.666 & 0.915 & 0.038 \\
+Adult & XGBoost & 0.875 $\pm$ 0.001 & 0.716 & 0.930 & 0.009 \\
+Adult & MLP & 0.857 $\pm$ 0.003 & 0.669 & 0.912 & 0.010 \\
+\midrule
+Heart & LR & 0.833 $\pm$ 0.028 & 0.811 & 0.916 & 0.113 \\
+Heart & RF & 0.842 $\pm$ 0.029 & 0.825 & 0.913 & 0.125 \\
+Heart & XGBoost & 0.815 $\pm$ 0.028 & 0.795 & 0.887 & 0.119 \\
+Heart & MLP & 0.844 $\pm$ 0.018 & 0.821 & 0.919 & 0.107 \\
+\midrule
+Credit & LR & 0.810 $\pm$ 0.002 & 0.360 & 0.719 & 0.046 \\
+Credit & RF & 0.817 $\pm$ 0.002 & 0.459 & 0.778 & 0.015 \\
+Credit & XGBoost & 0.817 $\pm$ 0.002 & 0.467 & 0.776 & 0.017 \\
+Credit & MLP & 0.817 $\pm$ 0.001 & 0.456 & 0.769 & 0.014 \\
+\midrule
+Crop & LR & 0.971 $\pm$ 0.002 & 0.971 & 1.000 & 0.142 \\
+Crop & RF & 0.996 $\pm$ 0.001 & 0.996 & 1.000 & 0.084 \\
+Crop & XGBoost & 0.993 $\pm$ 0.002 & 0.993 & 1.000 & 0.018 \\
+Crop & MLP & 0.965 $\pm$ 0.012 & 0.965 & 1.000 & 0.088 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{RQ1: Performance and Calibration Under Drift}
+At strength $s=1$, the worst accuracy loss is 0.90 on Crop, 0.61 on Adult, 0.10 on Credit and 0.07 on Heart (Table~\ref{tab:s1}, Fig.~\ref{fig:acc}). ECE rises by up to 0.81, 0.63, 0.11 and 0.04 respectively (Fig.~\ref{fig:ece}).
+
+\begin{table}[t]
+\centering
+\caption{Accuracy change at drift strength $s=1$}
+\label{tab:s1}
+\footnotesize
+\begin{tabular}{lcccc}
+\toprule
+\hdr Dataset, drift & LR & RF & XGBoost & MLP \\
+\midrule
+Adult shift & $-0.359$ & $-0.364$ & $-0.607$ & $-0.376$ \\
+Adult scale & $-0.412$ & $-0.088$ & $-0.185$ & $-0.291$ \\
+Adult noise & $-0.090$ & $-0.122$ & $-0.156$ & $-0.086$ \\
+Adult missing & $-0.018$ & $-0.023$ & $-0.043$ & $-0.017$ \\
+\midrule
+Heart shift & $-0.053$ & $-0.055$ & $-0.024$ & $-0.044$ \\
+Heart scale & $-0.066$ & $0.000$ & $-0.002$ & $-0.048$ \\
+Heart noise & $-0.024$ & $-0.013$ & $-0.018$ & $-0.037$ \\
+Heart missing & $-0.004$ & $-0.018$ & $-0.020$ & $-0.022$ \\
+\midrule
+Credit shift & $+0.002$ & $-0.026$ & $-0.034$ & $-0.011$ \\
+Credit scale & $+0.002$ & $-0.012$ & $-0.026$ & $-0.026$ \\
+Credit noise & $-0.040$ & $-0.034$ & $-0.044$ & $-0.102$ \\
+Credit missing & $-0.018$ & $-0.017$ & $-0.018$ & $-0.018$ \\
+\midrule
+Crop shift & $-0.709$ & $-0.897$ & $-0.883$ & $-0.773$ \\
+Crop scale & $-0.891$ & $-0.894$ & $-0.875$ & $-0.894$ \\
+Crop noise & $-0.596$ & $-0.707$ & $-0.723$ & $-0.592$ \\
+Crop missing & $-0.448$ & $-0.386$ & $-0.362$ & $-0.444$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Mean change over all drift types and strengths}
+\label{tab:mean}
+\footnotesize
+\begin{tabular}{lcccc}
+\toprule
+\hdr Dataset, metric & LR & RF & XGBoost & MLP \\
+\midrule
+Adult $\Delta$Acc & $-0.201$ & $-0.135$ & $-0.182$ & $-0.177$ \\
+Adult $\Delta$ECE & $+0.216$ & $+0.079$ & $+0.179$ & $+0.165$ \\
+Heart $\Delta$Acc & $-0.050$ & $-0.025$ & $-0.024$ & $-0.050$ \\
+Heart $\Delta$ECE & $+0.034$ & $+0.010$ & $+0.020$ & $+0.018$ \\
+Credit $\Delta$Acc & $-0.016$ & $-0.050$ & $-0.029$ & $-0.050$ \\
+Credit $\Delta$ECE & $+0.009$ & $+0.048$ & $+0.048$ & $+0.051$ \\
+Crop $\Delta$Acc & $-0.577$ & $-0.637$ & $-0.649$ & $-0.590$ \\
+Crop $\Delta$ECE & $+0.281$ & $+0.117$ & $+0.327$ & $+0.355$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/rq1_accuracy.png}
+\caption{Accuracy under global feature drift (all numeric features drifted). Rows: datasets; columns: drift types. Shaded bands show $\pm$1 standard deviation over 5 seeds.}
+\label{fig:acc}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/rq1_ece.png}
+\caption{Expected calibration error (ECE) under global feature drift. ECE rises roughly in step with the accuracy loss in Fig.~\ref{fig:acc}.}
+\label{fig:ece}
+\end{figure*}
+
+Table~\ref{tab:mean} averages over all drift types and strengths. Four patterns hold:
+\begin{enumerate}
+\item \textit{Calibration fails with accuracy.} Where accuracy falls by 0.3 or more (Adult, Crop), ECE rises by a similar amount and overconfidence (confidence $-$ accuracy) reaches $+0.64$ on Adult and $+0.90$ on Crop. Models stay confident while they are wrong.
+\item \textit{Datasets differ more than models.} Crop's classes are separated by a few soil and climate thresholds, so a $1\sigma$ shift moves most rows into another crop's region. Credit accuracy barely moves because 78\% of clients do not default, so accuracy stays near the majority rate. The damage shows in the other metrics: at $s=1$, F1 falls by up to 0.28 and AUC by up to 0.14 (XGBoost, shift and noise).
+\item \textit{No model is robust everywhere.} RF is most robust on Adult and Heart (with XGBoost), LR on Credit, and LR and MLP on Crop, where the sharp splits of tree ensembles fail hardest. RF has the smallest ECE increase on three of four datasets.
+\item \textit{Mean-imputed missingness}, the drift TabFSBench studies, is the mildest type on Adult, Heart and Crop, and about as mild as scale on Credit. Shift (Adult, Heart), scale (Crop) and noise (Credit) are the most damaging.
+\end{enumerate}
+
+Where the drift lands matters as much as its strength (E2). Drifting only the most SHAP-important numeric feature costs far more accuracy than drifting the least important one (Table~\ref{tab:e2}). Heart effects are small and noisy: with 91 test rows, one patient changes accuracy by 0.011, so seed-to-seed spread often exceeds the drift effect.
+
+\begin{table}[t]
+\centering
+\caption{Drifting the most vs least important feature (E2)}
+\label{tab:e2}
+\footnotesize
+\begin{tabular}{lL{3.3cm}cc}
+\toprule
+\hdr Dataset & Most important feature (models agreeing) & Drop, most & Drop, least \\
+\midrule
+Adult & education\_num, capital\_gain or age (varies by model) & 0.037 & 0.001 \\
+Heart & ca (4/4) & 0.019 & 0.001 \\
+Credit & PAY\_0, latest repayment status (4/4) & 0.036 & 0.000 \\
+Crop & humidity (RF, XGBoost; most seeds for LR, MLP) & 0.229 & 0.086 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{RQ2: SHAP Ranking Stability}
+SHAP rankings degrade steadily with drift strength on every dataset, and fastest under scale drift (Table~\ref{tab:shap}, Fig.~\ref{fig:shap}).
+
+\begin{table}[t]
+\centering
+\caption{Mean Spearman $\rho$ between clean and drifted SHAP importance}
+\label{tab:shap}
+\footnotesize
+\begin{tabular}{lccccc}
+\toprule
+\hdr Dataset & $s=0.25$ & 0.5 & 1 & 1.5 & 2 \\
+\midrule
+Adult & 0.976 & 0.953 & 0.925 & 0.900 & 0.864 \\
+Heart & 0.966 & 0.934 & 0.890 & 0.843 & 0.794 \\
+Credit & 0.964 & 0.932 & 0.873 & 0.838 & 0.800 \\
+Crop & 0.952 & 0.869 & 0.804 & 0.788 & 0.750 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Tree ensembles keep the most stable rankings: RF ($\rho=0.88$--$0.96$) and XGBoost (0.83--0.999), the latter almost unchanged on Crop. LR and MLP are least stable on Heart and Crop (0.72--0.83). Scale drift is the worst case. At $s=1$ on Crop, LR and MLP rankings become unrelated to the clean ones ($\rho\approx0$); on Heart, LR and MLP fall to $\rho=0.46$--$0.50$. An explanation computed before deployment may therefore name the wrong drivers after drift.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/rq2_shap_stability.png}
+\caption{Spearman $\rho$ between clean and drifted SHAP importance rankings. Scale drift destroys the LR and MLP rankings on Heart and Crop.}
+\label{fig:shap}
+\end{figure*}
+
+\subsection{RQ3: Does IWDS Predict the Performance Drop?}
+IWDS predicts the accuracy drop better than mean PSI in 74 of 80 dataset $\times$ model $\times$ seed runs (Wilcoxon $p=2\times10^{-12}$) and better than mean KS in 54 of 80 ($p=1.1\times10^{-4}$) (Tables~\ref{tab:rq3} and \ref{tab:wilcoxon}, Fig.~\ref{fig:rq3}).
+
+\begin{table}[t]
+\centering
+\caption{Mean Spearman $\rho$ between drift score and accuracy drop over 80 random scenarios (higher is better)}
+\label{tab:rq3}
+\footnotesize
+\begin{tabular}{llcccc}
+\toprule
+\hdr Dataset & Model & Mean PSI & Mean KS & IWDS & IW-KS \\
+\midrule
+Adult & LR & 0.668 & 0.711 & 0.799 & 0.803 \\
+Adult & RF & 0.470 & 0.565 & 0.589 & 0.666 \\
+Adult & XGBoost & 0.591 & 0.671 & 0.682 & 0.785 \\
+Adult & MLP & 0.624 & 0.668 & 0.735 & 0.785 \\
+\midrule
+Heart & LR & 0.342 & 0.362 & 0.380 & 0.453 \\
+Heart & RF & 0.139 & 0.198 & 0.189 & 0.297 \\
+Heart & XGBoost & 0.069 & 0.139 & 0.132 & 0.230 \\
+Heart & MLP & 0.429 & 0.467 & 0.472 & 0.510 \\
+\midrule
+Credit & LR & 0.126 & 0.252 & 0.236 & 0.355 \\
+Credit & RF & 0.280 & 0.241 & 0.324 & 0.301 \\
+Credit & XGBoost & 0.317 & 0.298 & 0.341 & 0.353 \\
+Credit & MLP & 0.493 & 0.427 & 0.534 & 0.460 \\
+\midrule
+Crop & LR & 0.780 & 0.801 & 0.793 & 0.801 \\
+Crop & RF & 0.618 & 0.682 & 0.755 & 0.827 \\
+Crop & XGBoost & 0.559 & 0.636 & 0.722 & 0.825 \\
+Crop & MLP & 0.775 & 0.798 & 0.795 & 0.809 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Paired comparison of drift scores (two-sided Wilcoxon signed-rank test)}
+\label{tab:wilcoxon}
+\footnotesize
+\begin{tabular}{lccc}
+\toprule
+\hdr Comparison & Mean $\Delta\rho$ & Better in & $p$ \\
+\midrule
+IWDS vs mean PSI (all) & $+0.075$ & 74/80 & $2.0\times10^{-12}$ \\
+IWDS vs mean PSI (Adult) & $+0.113$ & 20/20 & $1.9\times10^{-6}$ \\
+IWDS vs mean PSI (Heart) & $+0.048$ & 17/20 & $0.006$ \\
+IWDS vs mean PSI (Credit) & $+0.055$ & 17/20 & $3.2\times10^{-4}$ \\
+IWDS vs mean PSI (Crop) & $+0.083$ & 20/20 & $1.9\times10^{-6}$ \\
+IWDS vs mean KS (all) & $+0.035$ & 54/80 & $1.1\times10^{-4}$ \\
+IW-KS vs IWDS (all) & $+0.049$ & 61/80 & $3.7\times10^{-8}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/rq3_score_correlation.png}
+\caption{Spearman $\rho$ between each label-free drift score and the observed accuracy drop. Error bars show $\pm$1 standard deviation over 5 seeds.}
+\label{fig:rq3}
+\end{figure*}
+
+Importance weighting helps most where models depend on a few features: for tree ensembles on Adult and Crop, IWDS gains 0.09--0.16 in $\rho$ over mean PSI and IW-KS gains 0.19--0.27. IW-KS is the best score in 13 of 16 dataset $\times$ model pairs. As a harmful-drift flag (accuracy drop $>0.02$), its mean AUC is 0.90 (Adult), 0.91 (Credit), 0.93 (Crop) and 0.76 (Heart), against 0.80, 0.69, 0.82 and 0.66 for mean PSI. All scores are weak on Heart and Credit for models that barely degrade ($\rho\leq0.36$), because there the drop is mostly noise.
+
+\subsection{Real Site Shift (Heart Disease, Cleveland to Other Hospitals)}
+\label{sec:site}
+Real site shift is mild for Hungary but severe for Switzerland and Long Beach VA, and much of that drop coincides with label shift that no feature-drift score can see (Table~\ref{tab:site}). Hungary has a mean PSI of 0.94, yet every model keeps its Cleveland accuracy within 0.04. Long Beach VA and Switzerland lose 0.06--0.22 accuracy, and their disease prevalence (75\%, 93\%) differs sharply from Cleveland's 46\%.
+
+\begin{table*}[t]
+\centering
+\caption{Real site shift: models trained on Cleveland, tested on other hospitals}
+\label{tab:site}
+\footnotesize
+\begin{tabular}{lcccccc}
+\toprule
+\hdr Site & $n$ & Positive rate & Missing values & Mean PSI & Accuracy (LR / RF / XGBoost / MLP) & AUC range \\
+\midrule
+Cleveland (5-fold CV) & 303 & 46\% & 0.2\% & -- & 0.85 / 0.83 / 0.82 / 0.85 & 0.89--0.91 \\
+Hungary & 294 & 36\% & 20\% & 0.94 & 0.83 / 0.84 / 0.83 / 0.82 & 0.88--0.91 \\
+Long Beach VA & 200 & 75\% & 29\% & 1.05 & 0.63 / 0.61 / 0.61 / 0.65 & 0.70--0.72 \\
+Switzerland & 123 & 93\% & 25\% & 1.53 & 0.74 / 0.72 / 0.76 / 0.73 & 0.72--0.80 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Discussion}
+Across four datasets the results confirm TabFSBench's main observations, extend them to drift types it did not test, and show that accuracy alone understates the damage.
+
+\subsection{Comparison With TabFSBench}
+Table~\ref{tab:compare} maps each TabFSBench observation to our finding. The disagreement on the third observation has a plausible cause. TabFSBench removes features, so a model's loss is bounded by the information in the missing columns. Shift and scale push values outside the training range, where boosted trees and linear models extrapolate confidently and the sharp splits of tree ensembles send rows to the wrong leaf. Robustness to removal therefore does not imply robustness to distortion.
+
+\begin{table*}[t]
+\centering
+\caption{Comparison with the observations of TabFSBench \cite{cheng2025tabfsbench}}
+\label{tab:compare}
+\footnotesize
+\begin{tabular}{L{5.2cm}L{11.2cm}}
+\toprule
+\hdr TabFSBench observation & Our finding \\
+\midrule
+Most models have limited robustness to feature shift & Confirmed and stronger: shift, scale and noise cost up to 0.90 accuracy on Crop and 0.61 on Adult, far more than mean-imputed missingness \\
+Shifted-feature importance is linearly related to degradation ($\rho=0.74$) & Confirmed with model-specific SHAP importance: drift in the most important feature costs 0.037 vs 0.001 accuracy (Adult), 0.036 vs 0.000 (Credit) and 0.229 vs 0.086 (Crop); IW-KS tracks the drop at $\rho$ up to 0.83 without labels \\
+Closed-environment performance predicts shift performance & Not supported: XGBoost, best on clean Adult, loses the most under shift ($-0.607$ at $s=1$); RF and XGBoost, best on clean Crop, lose the most on average \\
+Mean imputation is the best simple fill & Consistent: mean-imputed missingness is the mildest drift type on three of four datasets \\
+Real feature shift on Heart data (Appendix C) & Site shift is mild for Hungary and severe for VA and Switzerland, mostly through label shift \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Implications for Practice}
+\begin{enumerate}
+\item \textit{Monitor calibration, not only accuracy.} Under strong drift, confidence stays high while accuracy collapses (overconfidence up to $+0.90$ on Crop), so confidence-based abstention gives false comfort.
+\item \textit{Do not rely on accuracy for imbalanced targets.} On Credit, accuracy stays near the 78\% majority rate while F1 falls by up to 0.28.
+\item \textit{Weight drift monitors by model importance.} IWDS needs only unlabeled production data and one SHAP pass on clean data. It ranks harmful drift better than mean PSI (74 of 80 runs) and mean KS (54 of 80).
+\item \textit{Prefer KS over PSI as the base statistic.} IW-KS beats IWDS in 61 of 80 runs; PSI saturates and depends on binning.
+\item \textit{Test robustness on the target data.} No model family was most robust on all four datasets, and the cleanest-scoring models were often the most fragile.
+\item \textit{Recompute explanations after drift, and check label shift separately.} SHAP rankings for LR and MLP can lose all relation to the clean ranking, and the Heart sites show that feature-drift scores cannot see changes in base rates.
+\end{enumerate}
+
+\subsection{Limitations}
+\begin{itemize}
+\item Four datasets, of which two are large (Adult, Credit); Heart has 91 test rows per split, so its estimates have high variance.
+\item Drift is synthetic and applied per feature; correlated, multivariate and concept drift are not simulated.
+\item Ordinal codes (Credit repayment status, Heart ca) are drifted as continuous values, which can create codes that never occur in practice.
+\item SHAP importances for the MLP use a permutation explainer on 200 rows, which adds estimation noise to RQ2.
+\item IWDS assumes that clean-data importance stays valid under drift, which RQ2 shows is only approximately true.
+\item The real-shift check mixes covariate shift, missingness and label shift, which we cannot separate with 123--294 patients per site.
+\end{itemize}
+
+\section{Conclusion and Future Work}
+Models cannot be trusted under feature drift on accuracy alone: their calibration and explanations fail too, and an importance-weighted drift score is a better label-free warning than unweighted PSI or KS.
+
+Across four tabular datasets, four model families and five seeds, drift at one standard deviation cost up to 0.90 accuracy (Crop) and 0.61 (Adult), with ECE and overconfidence rising almost one for one. On imbalanced Credit data accuracy hid the damage, which F1 and AUC revealed. No model family was robust everywhere, and drift in a model's most important feature caused most of the loss. SHAP rankings lost stability as drift grew, most for LR and MLP. IWDS beat mean PSI as a predictor of the accuracy drop in 74 of 80 runs and mean KS in 54 of 80; its KS variant was the best score overall.
+
+Future work will (i) extend the study to the full TabFSBench dataset suite and to deep tabular models and LLMs; (ii) simulate correlated and concept drift, and separate label shift from covariate shift on real multi-site data; and (iii) use IWDS to trigger recalibration or retraining, and test drift-robust training such as augmentation with the drift operators studied here.
+
+\begin{thebibliography}{99}
+
+\bibitem{quinonero2009}
+J.~Qui\~{n}onero-Candela, M.~Sugiyama, A.~Schwaighofer, and N.~D.~Lawrence, Eds., \emph{Dataset Shift in Machine Learning}. Cambridge, MA, USA: MIT Press, 2009.
+
+\bibitem{moreno2012}
+J.~G.~Moreno-Torres, T.~Raeder, R.~Alaiz-Rodr\'{i}guez, N.~V.~Chawla, and F.~Herrera, ``A unifying view on dataset shift in classification,'' \emph{Pattern Recognit.}, vol.~45, no.~1, pp.~521--530, 2012.
+
+\bibitem{cheng2025tabfsbench}
+Z.-J.~Cheng, Z.-Y.~Jia, Z.~Zhou, Y.-F.~Li, and L.-Z.~Guo, ``TabFSBench: Tabular benchmark for feature shifts in open environments,'' in \emph{Proc. 42nd Int. Conf. Mach. Learn. (ICML)}, 2025.
+
+\bibitem{gama2014}
+J.~Gama, I.~\v{Z}liobait\.{e}, A.~Bifet, M.~Pechenizkiy, and A.~Bouchachia, ``A survey on concept drift adaptation,'' \emph{ACM Comput. Surv.}, vol.~46, no.~4, pp.~1--37, 2014.
+
+\bibitem{gardner2023tableshift}
+J.~Gardner, Z.~Popovi\'{c}, and L.~Schmidt, ``Benchmarking distribution shift in tabular data with TableShift,'' in \emph{Adv. Neural Inf. Process. Syst. (NeurIPS) Datasets and Benchmarks Track}, 2023.
+
+\bibitem{liu2023whyshift}
+J.~Liu, T.~Wang, P.~Cui, and H.~Namkoong, ``On the need for a language describing distribution shifts: Illustrations on tabular datasets,'' in \emph{Adv. Neural Inf. Process. Syst. (NeurIPS) Datasets and Benchmarks Track}, 2023.
+
+\bibitem{grinsztajn2022}
+L.~Grinsztajn, E.~Oyallon, and G.~Varoquaux, ``Why do tree-based models still outperform deep learning on typical tabular data?'' in \emph{Adv. Neural Inf. Process. Syst. (NeurIPS) Datasets and Benchmarks Track}, 2022.
+
+\bibitem{rabanser2019}
+S.~Rabanser, S.~G\"{u}nnemann, and Z.~C.~Lipton, ``Failing loudly: An empirical study of methods for detecting dataset shift,'' in \emph{Adv. Neural Inf. Process. Syst. (NeurIPS)}, 2019.
+
+\bibitem{siddiqi2006}
+N.~Siddiqi, \emph{Credit Risk Scorecards: Developing and Implementing Intelligent Credit Scoring}. Hoboken, NJ, USA: Wiley, 2006.
+
+\bibitem{guo2017}
+C.~Guo, G.~Pleiss, Y.~Sun, and K.~Q.~Weinberger, ``On calibration of modern neural networks,'' in \emph{Proc. 34th Int. Conf. Mach. Learn. (ICML)}, 2017.
+
+\bibitem{naeini2015}
+M.~P.~Naeini, G.~F.~Cooper, and M.~Hauskrecht, ``Obtaining well calibrated probabilities using Bayesian binning,'' in \emph{Proc. AAAI Conf. Artif. Intell.}, 2015.
+
+\bibitem{ovadia2019}
+Y.~Ovadia, E.~Fertig, J.~Ren, Z.~Nado, D.~Sculley, S.~Nowozin, J.~V.~Dillon, B.~Lakshminarayanan, and J.~Snoek, ``Can you trust your model's uncertainty? Evaluating predictive uncertainty under dataset shift,'' in \emph{Adv. Neural Inf. Process. Syst. (NeurIPS)}, 2019.
+
+\bibitem{lundberg2017}
+S.~M.~Lundberg and S.-I.~Lee, ``A unified approach to interpreting model predictions,'' in \emph{Adv. Neural Inf. Process. Syst. (NeurIPS)}, 2017.
+
+\bibitem{lundberg2020}
+S.~M.~Lundberg, G.~Erion, H.~Chen, A.~DeGrave, J.~M.~Prutkin, B.~Nair, R.~Katz, J.~Himmelfarb, N.~Bansal, and S.-I.~Lee, ``From local explanations to global understanding with explainable AI for trees,'' \emph{Nat. Mach. Intell.}, vol.~2, no.~1, pp.~56--67, 2020.
+
+\bibitem{alvarez2018}
+D.~Alvarez-Melis and T.~S.~Jaakkola, ``On the robustness of interpretability methods,'' presented at the \emph{ICML Workshop Human Interpretability Mach. Learn.}, 2018.
+
+\bibitem{adult}
+B.~Becker and R.~Kohavi, ``Adult,'' UCI Machine Learning Repository, 1996. [Online]. Available: \url{https://doi.org/10.24432/C5XW20}
+
+\bibitem{heart}
+A.~Janosi, W.~Steinbrunn, M.~Pfisterer, and R.~Detrano, ``Heart Disease,'' UCI Machine Learning Repository, 1988. [Online]. Available: \url{https://doi.org/10.24432/C52P4X}
+
+\bibitem{detrano1989}
+R.~Detrano, A.~Janosi, W.~Steinbrunn, M.~Pfisterer, J.~Schmid, S.~Sandhu, K.~Guppy, S.~Lee, and V.~Froelicher, ``International application of a new probability algorithm for the diagnosis of coronary artery disease,'' \emph{Amer. J. Cardiol.}, vol.~64, no.~5, pp.~304--310, 1989.
+
+\bibitem{yeh2009}
+I.-C.~Yeh and C.-H.~Lien, ``The comparisons of data mining techniques for the predictive accuracy of probability of default of credit card clients,'' \emph{Expert Syst. Appl.}, vol.~36, no.~2, pp.~2473--2480, 2009. Dataset: \url{https://doi.org/10.24432/C55S3H}
+
+\bibitem{ingle2020}
+A.~Ingle, ``Crop Recommendation Dataset,'' Kaggle, 2020. [Online]. Available: \url{https://www.kaggle.com/datasets/atharvaingle/crop-recommendation-dataset}
+
+\bibitem{chen2016}
+T.~Chen and C.~Guestrin, ``XGBoost: A scalable tree boosting system,'' in \emph{Proc. 22nd ACM SIGKDD Int. Conf. Knowl. Discov. Data Min.}, 2016, pp.~785--794.
+
+\end{thebibliography}
+
+\end{document}

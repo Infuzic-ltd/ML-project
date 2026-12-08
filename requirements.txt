@@ -1,0 +1,10 @@
+numpy
+pandas
+scipy
+scikit-learn
+xgboost-cpu
+shap
+matplotlib
+nbconvert
+ipykernel
+xlrd
